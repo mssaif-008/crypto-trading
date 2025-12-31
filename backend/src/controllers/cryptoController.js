@@ -2,6 +2,33 @@ const axios = require('axios');
 
 const COINGECKO_API = 'https://api.coingecko.com/api/v3';
 
+// In-memory cache for trending coins (TTL: 5 minutes)
+const cache = {
+  trendingCoins: {
+    data: null,
+    timestamp: null,
+    ttl: 5 * 60 * 1000, // 5 minutes in ms
+  },
+};
+
+// Retry logic with exponential backoff
+const retryAxios = async (axiosCall, maxRetries = 3, delayMs = 1000) => {
+  let lastError;
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      return await axiosCall();
+    } catch (error) {
+      lastError = error;
+      if (i < maxRetries - 1) {
+        const delay = delayMs * Math.pow(2, i);
+        console.log(`Retry attempt ${i + 1}/${maxRetries - 1} after ${delay}ms`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+  throw lastError;
+};
+
 // Simple trend analysis (in production, use proper ML)
 const analyzeTrend = (coin) => {
   const change = coin.market_cap_change_percentage_24h || 0;
@@ -30,39 +57,73 @@ const analyzeTrend = (coin) => {
 
 exports.getTrendingCoins = async (req, res) => {
   try {
-    const response = await axios.get(
-      `${COINGECKO_API}/markets?vs_currency=usd&order=market_cap_desc&per_page=20&sparkline=false&price_change_percentage=24h`
+    // Check cache first
+    const now = Date.now();
+    if (
+      cache.trendingCoins.data &&
+      cache.trendingCoins.timestamp &&
+      now - cache.trendingCoins.timestamp < cache.trendingCoins.ttl
+    ) {
+      console.log('Returning cached trending coins');
+      return res.status(200).json({
+        success: true,
+        data: cache.trendingCoins.data,
+        cached: true,
+      });
+    }
+
+    // Fetch from CoinGecko with retry
+    const response = await retryAxios(
+      () =>
+        axios.get('https://api.coingecko.com/api/v3/coins/markets', {
+          params: {
+            vs_currency: 'usd',
+            order: 'market_cap_desc',
+            per_page: 20,
+            page: 1,
+            sparkline: false,
+          },
+        }),
+      3,
+      1000
     );
 
-    const signals = response.data.map((coin) => {
-      const { signal, strength } = analyzeTrend(coin);
-      return {
-        coinId: coin.id,
-        symbol: coin.symbol.toUpperCase(),
-        name: coin.name,
-        price: coin.current_price,
-        priceChange24h: coin.price_change_percentage_24h,
-        marketCap: coin.market_cap,
-        volume24h: coin.total_volume,
-        image: coin.image,
-        signal,
-        signalStrength: strength,
-        reasoning: `24h change: ${coin.price_change_percentage_24h?.toFixed(2)}% | Market Cap: $${(coin.market_cap / 1e9).toFixed(2)}B`,
-      };
-    });
+    // Update cache
+    cache.trendingCoins.data = response.data;
+    cache.trendingCoins.timestamp = now;
 
     res.status(200).json({
       success: true,
-      data: signals,
+      data: response.data,
+      cached: false,
     });
   } catch (error) {
+    console.error('getTrendingCoins error:', {
+      message: error.message,
+      stack: error.stack,
+      responseStatus: error.response?.status,
+      responseData: error.response?.data,
+    });
+
+    // If cache exists but expired, return it as fallback
+    if (cache.trendingCoins.data) {
+      console.log('Returning stale cache as fallback due to error');
+      return res.status(200).json({
+        success: true,
+        data: cache.trendingCoins.data,
+        cached: true,
+        stale: true,
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: 'Failed to fetch crypto data',
-      error: error.message,
+      error: error.response?.data || error.message,
     });
   }
 };
+
 
 exports.getCoinDetails = async (req, res) => {
   try {
@@ -96,6 +157,13 @@ exports.getCoinDetails = async (req, res) => {
       },
     });
   } catch (error) {
+    console.error('getCoinDetails error:', {
+      message: error.message,
+      stack: error.stack,
+      responseStatus: error.response?.status,
+      responseData: error.response?.data,
+    });
+
     res.status(500).json({
       success: false,
       message: 'Failed to fetch coin details',
@@ -131,6 +199,13 @@ exports.searchCoins = async (req, res) => {
       data: results,
     });
   } catch (error) {
+    console.error('searchCoins error:', {
+      message: error.message,
+      stack: error.stack,
+      responseStatus: error.response?.status,
+      responseData: error.response?.data,
+    });
+
     res.status(500).json({
       success: false,
       message: 'Search failed',
